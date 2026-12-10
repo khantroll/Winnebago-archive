@@ -192,10 +192,20 @@ def download_capture(row: sqlite3.Row, output_dir: Path, include_media: bool = F
 
 def make_zip(output_dir: Path, batch_id: str) -> Path:
     archive = output_dir.parent / f"classicwinnebagos_{batch_id}.zip"
+    files = [path for path in sorted(output_dir.rglob("*")) if path.is_file()]
+    written = 0
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-        for path in sorted(output_dir.rglob("*")):
-            if path.is_file():
+        for path in files:
+            try:
                 zf.write(path, path.relative_to(output_dir))
+            except OSError as exc:
+                # Windows can refuse to open a saved capture (error 225).
+                # Keep the rest of the batch in the zip.
+                print(f"left out of zip: {path.name}: {exc}")
+                continue
+            written += 1
+    if files and written == 0:
+        raise OSError(f"could not read any files for {archive.name}")
     return archive
 
 

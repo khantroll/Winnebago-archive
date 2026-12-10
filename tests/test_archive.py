@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ from winnebago_archive.cli import (
     is_allowed_host,
     is_allowed_mime,
     main,
+    make_zip,
     run_batch,
     safe_name,
 )
@@ -396,6 +398,30 @@ def test_run_downloads_files_skipped_by_an_older_database():
             assert revisit["error"] is None or revisit["error"] == "skipped warc revisit"
         finally:
             con.close()
+
+
+def test_make_zip_keeps_readable_pages_images_and_files():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        batch = root / "batch"
+        batch.mkdir()
+        (batch / "page.html").write_text("<html>hi</html>", encoding="utf-8")
+        (batch / "photo.jpg").write_bytes(b"\xff\xd8\xff")
+        (batch / "notes.pdf").write_bytes(b"%PDF-1.1")
+        (batch / "blocked.html").write_text("blocked", encoding="utf-8")
+        original = zipfile.ZipFile.write
+
+        def selective(self, filename, *args, **kwargs):
+            if Path(filename).name == "blocked.html":
+                raise OSError(22, "Invalid argument", filename)
+            return original(self, filename, *args, **kwargs)
+
+        with patch.object(zipfile.ZipFile, "write", selective):
+            archive = make_zip(batch, "TEST")
+        with zipfile.ZipFile(archive) as zf:
+            names = set(zf.namelist())
+        assert names == {"page.html", "photo.jpg", "notes.pdf"}
+        assert archive.name == "classicwinnebagos_TEST.zip"
 
 
 def test_download_failure_still_retries_after_the_delay():
