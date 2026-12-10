@@ -69,6 +69,19 @@ def db_connect(path: str) -> sqlite3.Connection:
     return con
 
 
+def checkpoint_db(con: sqlite3.Connection) -> None:
+    # Fold the WAL into the database file before that file is recorded.
+    con.commit()
+    checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if checkpoint is None or checkpoint[0]:
+        raise sqlite3.OperationalError("progress database checkpoint did not finish")
+
+
+def is_allowed_host(url: str) -> bool:
+    hostname = urllib.parse.urlparse(url).hostname
+    return hostname is not None and hostname.endswith(DOMAIN)
+
+
 def cdx_rows(from_year: int, to_year: int):
     seen = set()
     for host_pattern in (f"{DOMAIN}/*", f"*.{DOMAIN}/*"):
@@ -96,7 +109,7 @@ def _cdx_rows_for_pattern(host_pattern: str, from_year: int, to_year: int, seen:
     for row in payload[1:]:
         record = dict(zip(header, row))
         original = record["original"]
-        if not urllib.parse.urlparse(original).netloc.endswith(DOMAIN):
+        if not is_allowed_host(original):
             continue
         timestamp = record["timestamp"]
         identity = (record["urlkey"], timestamp)
@@ -111,16 +124,19 @@ def _cdx_rows_for_pattern(host_pattern: str, from_year: int, to_year: int, seen:
         )
 
 
-def discover(con: sqlite3.Connection, from_year: int, to_year: int) -> int:
+def discover(con: sqlite3.Connection, from_year: int, to_year: int, include_media: bool = False) -> int:
     count = 0
     now = datetime.now(timezone.utc).isoformat()
     for capture in cdx_rows(from_year, to_year):
+        state = "pending" if is_allowed_mime(capture.mime, include_media) else "skipped"
+        error = None if state == "pending" else f"skipped MIME type {capture.mime}"
         con.execute("""
           INSERT OR IGNORE INTO captures
-          (urlkey,timestamp,original,mime,status,digest,length,wayback_url,discovered_at)
-          VALUES (?,?,?,?,?,?,?,?,?)
+          (urlkey,timestamp,original,mime,status,digest,length,wayback_url,state,error,discovered_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)
         """, (capture.urlkey, capture.timestamp, capture.original, capture.mime,
-               capture.status, capture.digest, capture.length, capture.wayback_url, now))
+              capture.status, capture.digest, capture.length, capture.wayback_url,
+              state, error, now))
         count += 1
         if count % 100 == 0:
             con.commit()
@@ -163,7 +179,20 @@ def make_zip(output_dir: Path, batch_id: str) -> Path:
     return archive
 
 
+def _promote_skipped_media(con: sqlite3.Connection) -> None:
+    skipped = con.execute("SELECT id, mime FROM captures WHERE state='skipped'").fetchall()
+    ids = [(row["id"],) for row in skipped if is_allowed_mime(row["mime"], True)]
+    con.executemany(
+        "UPDATE captures SET state='pending', error=NULL WHERE id=? AND state='skipped'",
+        ids,
+    )
+    con.commit()
+
+
 def run_batch(con: sqlite3.Connection, output_root: Path, batch_size: int, delay: float, include_media: bool) -> Path | None:
+    if include_media:
+        # Discovery stores non-text rows as skipped. This run opted into media.
+        _promote_skipped_media(con)
     batch_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output_dir = output_root / batch_id
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -175,6 +204,11 @@ def run_batch(con: sqlite3.Connection, output_root: Path, batch_size: int, delay
     if not rows:
         return None
     for row in rows:
+        if not is_allowed_mime(row["mime"], include_media):
+            con.execute("UPDATE captures SET state='skipped', error=? WHERE id=?",
+                        (f"skipped MIME type {row['mime']}", row["id"]))
+            con.commit()
+            continue
         try:
             path, digest = download_capture(row, output_dir, include_media)
             con.execute("UPDATE captures SET state='done',local_path=?,sha256=?,downloaded_at=? WHERE id=?",
@@ -200,13 +234,20 @@ def main() -> None:
     parser.add_argument("--include-media", action="store_true")
     args = parser.parse_args()
     con = db_connect(args.db)
-    if args.discover:
-        print(f"discovered {discover(con, args.from_year, args.to_year)} capture rows")
-    if args.run:
-        archive = run_batch(con, Path(args.output_dir), args.batch_size, args.delay, args.include_media)
-        print(f"created {archive}" if archive else "no pending captures")
-    if not args.discover and not args.run:
-        parser.error("choose --discover and/or --run")
+    try:
+        if args.discover:
+            found = discover(con, args.from_year, args.to_year, args.include_media)
+            print(f"discovered {found} capture rows")
+        if args.run:
+            archive = run_batch(con, Path(args.output_dir), args.batch_size, args.delay, args.include_media)
+            print(f"created {archive}" if archive else "no pending captures")
+        if not args.discover and not args.run:
+            parser.error("choose --discover and/or --run")
+    finally:
+        try:
+            checkpoint_db(con)
+        finally:
+            con.close()
 
 
 if __name__ == "__main__":

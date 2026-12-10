@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 .venv/
 progress.db
+progress.db-wal
+progress.db-shm
 batch_output/
 .pytest_cache/
 

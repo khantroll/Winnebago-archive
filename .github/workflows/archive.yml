@@ -45,9 +45,11 @@ jobs:
           rm -f "$config_file"
       - name: Save progress database
         run: |
+          set -euo pipefail
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add progress.db
+          # progress.db stays gitignored so local and test databases are not added.
+          git add -f progress.db
           git diff --cached --quiet || git commit -m "Update archive progress"
           git push
 

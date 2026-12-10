@@ -1,9 +1,28 @@
+import io
+import json
+import shutil
+import sqlite3
+import subprocess
 import sys
+import tempfile
+import urllib.parse
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from winnebago_archive.cli import db_connect, is_allowed_mime, safe_name
+from winnebago_archive.cli import (
+    Capture,
+    cdx_rows,
+    checkpoint_db,
+    db_connect,
+    discover,
+    is_allowed_host,
+    is_allowed_mime,
+    main,
+    run_batch,
+    safe_name,
+)
 
 
 def _db_path():
@@ -17,6 +36,47 @@ def _remove_db(path):
         candidate = Path(str(path) + suffix)
         if candidate.exists():
             candidate.unlink()
+
+
+def _capture(original, mime, timestamp, digest="D"):
+    return Capture(
+        urlkey=f"{timestamp}-{digest}",
+        timestamp=timestamp,
+        original=original,
+        mime=mime,
+        status="200",
+        digest=digest,
+        length=1,
+        wayback_url=f"https://web.archive.org/web/{timestamp}id_/{original}",
+    )
+
+
+def _insert(con, mime, timestamp, state="pending"):
+    con.execute("""
+      INSERT INTO captures
+      (urlkey,timestamp,original,mime,status,digest,length,wayback_url,state,discovered_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
+    """, (
+        f"{timestamp}-{mime}", timestamp, "http://classicwinnebagos.com/page",
+        mime, "200", "D", 1,
+        "https://web.archive.org/web/id_/http://classicwinnebagos.com/page",
+        state, "2020-01-01T00:00:00+00:00",
+    ))
+    con.commit()
+
+
+def _capture_count(path):
+    con = sqlite3.connect(path)
+    try:
+        return con.execute("SELECT COUNT(*) FROM captures").fetchone()[0]
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        con.close()
+
+
+def _states(con):
+    return {row["mime"]: row["state"] for row in con.execute("SELECT mime, state FROM captures")}
 
 
 def test_database_is_resumable():
@@ -48,3 +108,243 @@ def test_safe_name_removes_path_separators():
     assert "/" not in name
     assert "\\" not in name
 
+
+def test_allowed_host_compares_hostname_without_port():
+    ported = "http://www.classicwinnebagos.com:80/"
+    parsed = urllib.parse.urlparse(ported)
+    assert parsed.hostname == "www.classicwinnebagos.com"
+    assert not parsed.netloc.endswith("classicwinnebagos.com")
+    assert is_allowed_host(ported)
+    assert is_allowed_host("http://user:pass@www.classicwinnebagos.com:80/forum")
+    assert is_allowed_host("https://forum.classicwinnebagos.com/index.html")
+    assert is_allowed_host("HTTP://WWW.CLASSICWINNEBAGOS.COM:80/")
+    assert not is_allowed_host("http://example.com:80/")
+    assert not is_allowed_host("http://classicwinnebagos.com.evil.com/")
+    assert not is_allowed_host("http:///")
+
+
+def test_cdx_rows_keep_ported_classic_hosts():
+    payload = [
+        ["urlkey", "timestamp", "original", "mimetype", "statuscode", "digest", "length"],
+        ["com,classicwinnebagos)/", "20060102030405", "http://www.classicwinnebagos.com:80/", "text/html", "200", "AAA", "12"],
+        ["com,classicwinnebagos)/forum", "20060102030406", "http://user:pass@www.classicwinnebagos.com:80/forum", "text/html", "200", "BBB", "12"],
+        ["com,classicwinnebagos,forum)/", "20060102030407", "https://forum.classicwinnebagos.com/index.html", "text/html", "200", "CCC", "12"],
+        ["com,example)/", "20060102030408", "http://example.com:80/", "text/html", "200", "DDD", "12"],
+        ["com,evil)/", "20060102030409", "http://classicwinnebagos.com.evil.com/a", "text/html", "200", "EEE", "12"],
+    ]
+
+    def fake_urlopen(*args, **kwargs):
+        return io.BytesIO(json.dumps(payload).encode())
+
+    with patch("winnebago_archive.cli.urllib.request.urlopen", fake_urlopen):
+        found = list(cdx_rows(2000, 2025))
+    originals = {item.original for item in found}
+    assert "http://www.classicwinnebagos.com:80/" in originals
+    assert "http://user:pass@www.classicwinnebagos.com:80/forum" in originals
+    assert "https://forum.classicwinnebagos.com/index.html" in originals
+    assert "http://example.com:80/" not in originals
+    assert "http://classicwinnebagos.com.evil.com/a" not in originals
+
+
+def test_checkpoint_writes_rows_into_the_database_file():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "progress.db"
+        con = db_connect(str(db_path))
+        try:
+            _insert(con, "text/html", "20010101120000")
+            before = Path(tmp) / "before.db"
+            shutil.copy(db_path, before)
+            assert _capture_count(before) in (None, 0)
+            checkpoint_db(con)
+            after = Path(tmp) / "after.db"
+            shutil.copy(db_path, after)
+            assert _capture_count(after) == 1
+            assert _capture_count(before) in (None, 0)
+        finally:
+            con.close()
+
+
+def test_main_checkpoints_database_before_exit():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = str(Path(tmp) / "progress.db")
+        capture = _capture("http://classicwinnebagos.com/", "text/html", "20060102120000")
+        calls = []
+        real_checkpoint = checkpoint_db
+
+        def wrapped(con):
+            calls.append(con.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
+            real_checkpoint(con)
+
+        argv = ["winnebago_archive", "--db", db_path, "--discover"]
+        with patch("winnebago_archive.cli.cdx_rows", lambda from_year, to_year: iter([capture])), \
+             patch("winnebago_archive.cli.checkpoint_db", wrapped), \
+             patch.object(sys, "argv", argv):
+            main()
+        assert calls == [1]
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(db_path + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        assert _capture_count(db_path) == 1
+
+
+def test_workflow_force_adds_progress_database():
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/archive.yml").read_text()
+    save = workflow.split("Save progress database", 1)[1]
+    assert "set -euo pipefail" in save
+    assert "git add -f progress.db" in save
+
+
+def test_gitignore_ignores_sqlite_sidecars():
+    root = Path(__file__).resolve().parents[1]
+    names = (
+        "progress.db-wal",
+        "progress.db-shm",
+        ".test-tmp/progress.db-wal",
+        ".test-tmp/progress.db-shm",
+    )
+    for name in names:
+        result = subprocess.run(["git", "check-ignore", "-q", "--", name], cwd=root, check=False)
+        assert result.returncode == 0, name
+
+
+def test_discover_marks_non_text_skipped():
+    captures = [
+        _capture("http://classicwinnebagos.com/a", "text/html", "1", "a"),
+        _capture("http://classicwinnebagos.com/a2", "text/html; charset=utf-8", "2", "b"),
+        _capture("http://classicwinnebagos.com/c", "text/css", "3", "c"),
+        _capture("http://classicwinnebagos.com/d", "application/javascript", "4", "d"),
+        _capture("http://classicwinnebagos.com/e", "application/json", "5", "e"),
+        _capture("http://classicwinnebagos.com/f", "application/xml", "6", "f"),
+        _capture("http://classicwinnebagos.com/g.jpg", "image/jpeg", "7", "g"),
+        _capture("http://classicwinnebagos.com/h.pdf", "application/pdf", "8", "h"),
+        _capture("http://classicwinnebagos.com/i.mp4", "video/mp4", "9", "i"),
+        _capture("http://classicwinnebagos.com/j.bin", "application/octet-stream", "10", "j"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        con = db_connect(str(Path(tmp) / "progress.db"))
+        try:
+            with patch("winnebago_archive.cli.cdx_rows", lambda from_year, to_year: iter(captures)):
+                assert discover(con, 2000, 2025) == len(captures)
+            states = _states(con)
+            for mime in ("text/html", "text/html; charset=utf-8", "text/css",
+                         "application/javascript", "application/json", "application/xml"):
+                assert states[mime] == "pending", mime
+            for mime in ("image/jpeg", "application/pdf", "video/mp4", "application/octet-stream"):
+                assert states[mime] == "skipped", mime
+                row = con.execute("SELECT retry_count, error FROM captures WHERE mime=?", (mime,)).fetchone()
+                assert row["retry_count"] == 0
+                assert row["error"] == f"skipped MIME type {mime}"
+        finally:
+            con.close()
+
+
+def test_discover_include_media_keeps_media_pending():
+    captures = [
+        _capture("http://classicwinnebagos.com/a.jpg", "image/jpeg", "1", "a"),
+        _capture("http://classicwinnebagos.com/b.pdf", "application/pdf", "2", "b"),
+        _capture("http://classicwinnebagos.com/c.woff", "font/woff", "3", "c"),
+        _capture("http://classicwinnebagos.com/d.bin", "application/octet-stream", "4", "d"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        con = db_connect(str(Path(tmp) / "progress.db"))
+        try:
+            with patch("winnebago_archive.cli.cdx_rows", lambda from_year, to_year: iter(captures)):
+                discover(con, 2000, 2025, include_media=True)
+            states = _states(con)
+            assert states["image/jpeg"] == "pending"
+            assert states["application/pdf"] == "pending"
+            assert states["font/woff"] == "pending"
+            assert states["application/octet-stream"] == "skipped"
+        finally:
+            con.close()
+
+
+def _run_with_fakes(con, output_root, include_media, download):
+    sleeps = []
+    with patch("winnebago_archive.cli.time.sleep", lambda delay: sleeps.append(delay)), \
+         patch("winnebago_archive.cli.download_capture", download):
+        archive = run_batch(con, output_root, 10, 1.5, include_media)
+    return archive, sleeps
+
+
+def _fake_download(downloaded):
+    def fake_download(row, output_dir, include_media):
+        downloaded.append(row["mime"])
+        target = output_dir / f"{row['timestamp']}.bin"
+        target.write_bytes(b"ok")
+        return str(target), "hash"
+    return fake_download
+
+
+def test_pending_non_text_is_skipped_without_sleep_or_retry():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        con = db_connect(str(root / "progress.db"))
+        try:
+            _insert(con, "image/jpeg", "20010101120000")
+            _insert(con, "text/html", "20010101120001")
+            downloaded = []
+            archive, sleeps = _run_with_fakes(con, root, False, _fake_download(downloaded))
+            assert archive is not None
+            assert downloaded == ["text/html"]
+            assert sleeps == [1.5]
+            image = con.execute("SELECT state, retry_count, error FROM captures WHERE mime='image/jpeg'").fetchone()
+            assert image["state"] == "skipped"
+            assert image["retry_count"] == 0
+            assert image["error"] == "skipped MIME type image/jpeg"
+            assert con.execute("SELECT state FROM captures WHERE mime='text/html'").fetchone()["state"] == "done"
+            _archive, again = _run_with_fakes(con, root, False, _fake_download(downloaded))
+            assert _archive is None
+            assert again == []
+            assert downloaded == ["text/html"]
+        finally:
+            con.close()
+
+
+def test_include_media_downloads_rows_skipped_at_discovery():
+    captures = [
+        _capture("http://classicwinnebagos.com/a", "text/html", "1", "a"),
+        _capture("http://classicwinnebagos.com/b.jpg", "image/jpeg", "2", "b"),
+        _capture("http://classicwinnebagos.com/c.bin", "application/octet-stream", "3", "c"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        con = db_connect(str(root / "progress.db"))
+        try:
+            with patch("winnebago_archive.cli.cdx_rows", lambda from_year, to_year: iter(captures)):
+                discover(con, 2000, 2025)
+            assert _states(con)["image/jpeg"] == "skipped"
+            downloaded = []
+            archive, sleeps = _run_with_fakes(con, root, True, _fake_download(downloaded))
+            assert archive is not None
+            assert downloaded == ["text/html", "image/jpeg"]
+            assert sleeps == [1.5, 1.5]
+            assert _states(con)["application/octet-stream"] == "skipped"
+            skipped = con.execute(
+                "SELECT retry_count FROM captures WHERE mime='application/octet-stream'"
+            ).fetchone()
+            assert skipped["retry_count"] == 0
+        finally:
+            con.close()
+
+
+def test_download_failure_still_retries_after_the_delay():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        con = db_connect(str(root / "progress.db"))
+        try:
+            _insert(con, "text/html", "20010101120000")
+
+            def boom(row, output_dir, include_media):
+                raise TimeoutError("slow")
+
+            archive, sleeps = _run_with_fakes(con, root, False, boom)
+            assert archive is not None
+            assert sleeps == [1.5]
+            row = con.execute("SELECT state, retry_count, error FROM captures").fetchone()
+            assert row["state"] == "error"
+            assert row["retry_count"] == 1
+            assert "slow" in row["error"]
+        finally:
+            con.close()
