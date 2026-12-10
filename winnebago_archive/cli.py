@@ -92,7 +92,7 @@ def _cdx_rows_for_pattern(host_pattern: str, from_year: int, to_year: int, seen:
     params = {
         "url": host_pattern,
         "output": "json",
-        "filter": ["statuscode:200", "mimetype:!warc/revisit"],
+        "filter": ["statuscode:200", "!mimetype:warc/revisit"],
         "from": str(from_year),
         "to": str(to_year),
         "fl": "urlkey,timestamp,original,mimetype,statuscode,digest,length",

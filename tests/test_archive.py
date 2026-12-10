@@ -146,6 +146,25 @@ def test_cdx_rows_keep_ported_classic_hosts():
     assert "http://classicwinnebagos.com.evil.com/a" not in originals
 
 
+def test_cdx_query_negates_revisit_before_the_field_name():
+    # Wayback treats "mimetype:!warc/revisit" as a literal regex and returns [].
+    # Negation belongs in front of the field: "!mimetype:warc/revisit".
+    requested = []
+
+    def fake_urlopen(request, *args, **kwargs):
+        requested.append(request.full_url)
+        header = ["urlkey", "timestamp", "original", "mimetype", "statuscode", "digest", "length"]
+        return io.BytesIO(json.dumps([header]).encode())
+
+    with patch("winnebago_archive.cli.urllib.request.urlopen", fake_urlopen):
+        assert list(cdx_rows(2000, 2025)) == []
+
+    assert len(requested) == 2
+    for url in requested:
+        filters = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["filter"]
+        assert filters == ["statuscode:200", "!mimetype:warc/revisit"]
+
+
 def test_checkpoint_writes_rows_into_the_database_file():
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "progress.db"
