@@ -24,9 +24,9 @@ Useful options:
 --include-media
 ```
 
-The default mode archives HTML, text, CSS, and JavaScript. `--include-media`
-adds images, fonts, audio, video, and PDFs; use it only after estimating Drive
-space because old sites often contain many duplicate thumbnails.
+A normal batch archives HTML and other text, images, and other real files.
+WARC revisits stay out of the CDX query, and empty bodies are skipped.
+`--include-media` remains accepted and does not change that set.
 
 ## GitHub Actions and Drive
 
