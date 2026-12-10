@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from winnebago_archive.cli import (
     Capture,
+    SkipCapture,
+    capture_skip_reason,
     cdx_rows,
     checkpoint_db,
     db_connect,
@@ -38,7 +40,7 @@ def _remove_db(path):
             candidate.unlink()
 
 
-def _capture(original, mime, timestamp, digest="D"):
+def _capture(original, mime, timestamp, digest="D", length=1):
     return Capture(
         urlkey=f"{timestamp}-{digest}",
         timestamp=timestamp,
@@ -46,19 +48,19 @@ def _capture(original, mime, timestamp, digest="D"):
         mime=mime,
         status="200",
         digest=digest,
-        length=1,
+        length=length,
         wayback_url=f"https://web.archive.org/web/{timestamp}id_/{original}",
     )
 
 
-def _insert(con, mime, timestamp, state="pending"):
+def _insert(con, mime, timestamp, state="pending", length=1):
     con.execute("""
       INSERT INTO captures
       (urlkey,timestamp,original,mime,status,digest,length,wayback_url,state,discovered_at)
       VALUES (?,?,?,?,?,?,?,?,?,?)
     """, (
         f"{timestamp}-{mime}", timestamp, "http://classicwinnebagos.com/page",
-        mime, "200", "D", 1,
+        mime, "200", "D", length,
         "https://web.archive.org/web/id_/http://classicwinnebagos.com/page",
         state, "2020-01-01T00:00:00+00:00",
     ))
@@ -97,10 +99,18 @@ def test_database_has_retry_state():
     _remove_db(path)
 
 
-def test_media_is_opt_in():
+def test_real_files_are_eligible_without_a_media_flag():
     assert is_allowed_mime("text/html", False)
-    assert not is_allowed_mime("image/jpeg", False)
-    assert is_allowed_mime("image/jpeg", True)
+    assert is_allowed_mime("image/jpeg", False)
+    assert is_allowed_mime("application/pdf", False)
+    assert is_allowed_mime("application/octet-stream", False)
+    assert is_allowed_mime("application/x-javascript", False)
+    assert not is_allowed_mime("warc/revisit", True)
+    assert capture_skip_reason("image/png", 12575) is None
+    assert capture_skip_reason("application/pdf", 14234) is None
+    assert capture_skip_reason("warc/revisit", 20) == "skipped warc revisit"
+    assert capture_skip_reason("image/gif", 0) == "skipped empty body"
+    assert capture_skip_reason("text/html", 0) == "skipped empty body"
 
 
 def test_safe_name_removes_path_separators():
@@ -227,7 +237,7 @@ def test_gitignore_ignores_sqlite_sidecars():
         assert result.returncode == 0, name
 
 
-def test_discover_marks_non_text_skipped():
+def test_discover_keeps_pages_images_and_other_files():
     captures = [
         _capture("http://classicwinnebagos.com/a", "text/html", "1", "a"),
         _capture("http://classicwinnebagos.com/a2", "text/html; charset=utf-8", "2", "b"),
@@ -239,6 +249,8 @@ def test_discover_marks_non_text_skipped():
         _capture("http://classicwinnebagos.com/h.pdf", "application/pdf", "8", "h"),
         _capture("http://classicwinnebagos.com/i.mp4", "video/mp4", "9", "i"),
         _capture("http://classicwinnebagos.com/j.bin", "application/octet-stream", "10", "j"),
+        _capture("http://classicwinnebagos.com/k", "warc/revisit", "11", "k", length=40),
+        _capture("http://classicwinnebagos.com/empty.gif", "image/gif", "12", "m", length=0),
     ]
     with tempfile.TemporaryDirectory() as tmp:
         con = db_connect(str(Path(tmp) / "progress.db"))
@@ -247,34 +259,45 @@ def test_discover_marks_non_text_skipped():
                 assert discover(con, 2000, 2025) == len(captures)
             states = _states(con)
             for mime in ("text/html", "text/html; charset=utf-8", "text/css",
-                         "application/javascript", "application/json", "application/xml"):
+                         "application/javascript", "application/json", "application/xml",
+                         "image/jpeg", "application/pdf", "video/mp4", "application/octet-stream"):
                 assert states[mime] == "pending", mime
-            for mime in ("image/jpeg", "application/pdf", "video/mp4", "application/octet-stream"):
-                assert states[mime] == "skipped", mime
-                row = con.execute("SELECT retry_count, error FROM captures WHERE mime=?", (mime,)).fetchone()
-                assert row["retry_count"] == 0
-                assert row["error"] == f"skipped MIME type {mime}"
+            revisit = con.execute(
+                "SELECT state, retry_count, error FROM captures WHERE mime='warc/revisit'"
+            ).fetchone()
+            assert revisit["state"] == "skipped"
+            assert revisit["retry_count"] == 0
+            assert revisit["error"] == "skipped warc revisit"
+            empty = con.execute(
+                "SELECT state, retry_count, error FROM captures WHERE mime='image/gif'"
+            ).fetchone()
+            assert empty["state"] == "skipped"
+            assert empty["retry_count"] == 0
+            assert empty["error"] == "skipped empty body"
         finally:
             con.close()
 
 
-def test_discover_include_media_keeps_media_pending():
-    captures = [
-        _capture("http://classicwinnebagos.com/a.jpg", "image/jpeg", "1", "a"),
-        _capture("http://classicwinnebagos.com/b.pdf", "application/pdf", "2", "b"),
-        _capture("http://classicwinnebagos.com/c.woff", "font/woff", "3", "c"),
-        _capture("http://classicwinnebagos.com/d.bin", "application/octet-stream", "4", "d"),
-    ]
+def test_discover_reopens_skipped_images_and_files():
     with tempfile.TemporaryDirectory() as tmp:
         con = db_connect(str(Path(tmp) / "progress.db"))
         try:
-            with patch("winnebago_archive.cli.cdx_rows", lambda from_year, to_year: iter(captures)):
-                discover(con, 2000, 2025, include_media=True)
+            _insert(con, "image/jpeg", "1", state="skipped", length=100)
+            _insert(con, "application/pdf", "2", state="skipped", length=200)
+            _insert(con, "application/octet-stream", "3", state="skipped", length=300)
+            _insert(con, "warc/revisit", "4", state="skipped", length=40)
+            _insert(con, "image/gif", "5", state="skipped", length=0)
+            with patch("winnebago_archive.cli.cdx_rows", lambda from_year, to_year: iter(())):
+                assert discover(con, 2000, 2025) == 0
             states = _states(con)
             assert states["image/jpeg"] == "pending"
             assert states["application/pdf"] == "pending"
-            assert states["font/woff"] == "pending"
-            assert states["application/octet-stream"] == "skipped"
+            assert states["application/octet-stream"] == "pending"
+            assert states["warc/revisit"] == "skipped"
+            assert states["image/gif"] == "skipped"
+            assert con.execute(
+                "SELECT error FROM captures WHERE mime='image/jpeg'"
+            ).fetchone()["error"] is None
         finally:
             con.close()
 
@@ -296,54 +319,81 @@ def _fake_download(downloaded):
     return fake_download
 
 
-def test_pending_non_text_is_skipped_without_sleep_or_retry():
+def test_revisit_and_empty_are_skipped_without_sleep_or_retry():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         con = db_connect(str(root / "progress.db"))
         try:
-            _insert(con, "image/jpeg", "20010101120000")
-            _insert(con, "text/html", "20010101120001")
+            _insert(con, "image/jpeg", "20010101120000", length=80)
+            _insert(con, "warc/revisit", "20010101120001", length=40)
+            _insert(con, "text/html", "20010101120002", length=0)
             downloaded = []
             archive, sleeps = _run_with_fakes(con, root, False, _fake_download(downloaded))
             assert archive is not None
-            assert downloaded == ["text/html"]
+            assert downloaded == ["image/jpeg"]
             assert sleeps == [1.5]
-            image = con.execute("SELECT state, retry_count, error FROM captures WHERE mime='image/jpeg'").fetchone()
-            assert image["state"] == "skipped"
-            assert image["retry_count"] == 0
-            assert image["error"] == "skipped MIME type image/jpeg"
-            assert con.execute("SELECT state FROM captures WHERE mime='text/html'").fetchone()["state"] == "done"
+            revisit = con.execute(
+                "SELECT state, retry_count, error FROM captures WHERE mime='warc/revisit'"
+            ).fetchone()
+            assert revisit["state"] == "skipped"
+            assert revisit["retry_count"] == 0
+            assert revisit["error"] == "skipped warc revisit"
+            empty = con.execute(
+                "SELECT state, retry_count, error FROM captures WHERE mime='text/html'"
+            ).fetchone()
+            assert empty["state"] == "skipped"
+            assert empty["retry_count"] == 0
+            assert empty["error"] == "skipped empty body"
+            assert con.execute("SELECT state FROM captures WHERE mime='image/jpeg'").fetchone()["state"] == "done"
             _archive, again = _run_with_fakes(con, root, False, _fake_download(downloaded))
             assert _archive is None
             assert again == []
-            assert downloaded == ["text/html"]
+            assert downloaded == ["image/jpeg"]
         finally:
             con.close()
 
 
-def test_include_media_downloads_rows_skipped_at_discovery():
-    captures = [
-        _capture("http://classicwinnebagos.com/a", "text/html", "1", "a"),
-        _capture("http://classicwinnebagos.com/b.jpg", "image/jpeg", "2", "b"),
-        _capture("http://classicwinnebagos.com/c.bin", "application/octet-stream", "3", "c"),
-    ]
+def test_empty_response_body_is_skipped_without_sleep_or_retry():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         con = db_connect(str(root / "progress.db"))
         try:
-            with patch("winnebago_archive.cli.cdx_rows", lambda from_year, to_year: iter(captures)):
-                discover(con, 2000, 2025)
-            assert _states(con)["image/jpeg"] == "skipped"
-            downloaded = []
-            archive, sleeps = _run_with_fakes(con, root, True, _fake_download(downloaded))
+            _insert(con, "application/pdf", "20010101120000", length=20)
+
+            def empty_body(row, output_dir, include_media):
+                raise SkipCapture("skipped empty body")
+
+            archive, sleeps = _run_with_fakes(con, root, False, empty_body)
             assert archive is not None
-            assert downloaded == ["text/html", "image/jpeg"]
-            assert sleeps == [1.5, 1.5]
-            assert _states(con)["application/octet-stream"] == "skipped"
-            skipped = con.execute(
-                "SELECT retry_count FROM captures WHERE mime='application/octet-stream'"
+            assert sleeps == []
+            row = con.execute("SELECT state, retry_count, error FROM captures").fetchone()
+            assert row["state"] == "skipped"
+            assert row["retry_count"] == 0
+            assert row["error"] == "skipped empty body"
+        finally:
+            con.close()
+
+
+def test_run_downloads_files_skipped_by_an_older_database():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        con = db_connect(str(root / "progress.db"))
+        try:
+            _insert(con, "text/html", "1")
+            _insert(con, "image/jpeg", "2", state="skipped", length=100)
+            _insert(con, "application/octet-stream", "3", state="skipped", length=50)
+            _insert(con, "warc/revisit", "4", state="skipped", length=40)
+            downloaded = []
+            archive, sleeps = _run_with_fakes(con, root, False, _fake_download(downloaded))
+            assert archive is not None
+            assert downloaded == ["text/html", "image/jpeg", "application/octet-stream"]
+            assert sleeps == [1.5, 1.5, 1.5]
+            revisit = con.execute(
+                "SELECT state, retry_count, error FROM captures WHERE mime='warc/revisit'"
             ).fetchone()
-            assert skipped["retry_count"] == 0
+            assert revisit["state"] == "skipped"
+            assert revisit["retry_count"] == 0
+            assert revisit["error"] is None or revisit["error"] == "skipped warc revisit"
         finally:
             con.close()
 

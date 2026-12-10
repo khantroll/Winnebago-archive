@@ -21,8 +21,10 @@ DOMAIN = "classicwinnebagos.com"
 CDX_URL = "https://web.archive.org/cdx/search/cdx"
 DEFAULT_DB = "progress.db"
 DEFAULT_OUTPUT = "batch_output"
-MEDIA_TYPES = ("image/", "audio/", "video/", "application/pdf", "font/")
-TEXT_TYPES = ("text/", "application/javascript", "application/json", "application/xml")
+
+
+class SkipCapture(Exception):
+    """A capture to record as skipped, without a retry or the batch delay."""
 
 
 @dataclass(frozen=True)
@@ -125,22 +127,26 @@ def _cdx_rows_for_pattern(host_pattern: str, from_year: int, to_year: int, seen:
 
 
 def discover(con: sqlite3.Connection, from_year: int, to_year: int, include_media: bool = False) -> int:
+    # include_media is accepted so older commands still run. A normal batch
+    # already keeps images and other real files.
+    del include_media
     count = 0
     now = datetime.now(timezone.utc).isoformat()
     for capture in cdx_rows(from_year, to_year):
-        state = "pending" if is_allowed_mime(capture.mime, include_media) else "skipped"
-        error = None if state == "pending" else f"skipped MIME type {capture.mime}"
+        reason = capture_skip_reason(capture.mime, capture.length)
         con.execute("""
           INSERT OR IGNORE INTO captures
           (urlkey,timestamp,original,mime,status,digest,length,wayback_url,state,error,discovered_at)
           VALUES (?,?,?,?,?,?,?,?,?,?,?)
         """, (capture.urlkey, capture.timestamp, capture.original, capture.mime,
               capture.status, capture.digest, capture.length, capture.wayback_url,
-              state, error, now))
+              "pending" if reason is None else "skipped", reason, now))
         count += 1
         if count % 100 == 0:
             con.commit()
     con.commit()
+    # INSERT OR IGNORE leaves rows that an older run marked skipped.
+    promote_real_files(con)
     return count
 
 
@@ -153,17 +159,31 @@ def safe_name(url: str) -> str:
     return (value or "index")[:220]
 
 
-def is_allowed_mime(mime: str, include_media: bool) -> bool:
-    mime = mime.lower()
-    return mime.startswith(TEXT_TYPES) or (include_media and mime.startswith(MEDIA_TYPES))
+def capture_skip_reason(mime: str, length: int | None = None) -> str | None:
+    value = (mime or "").lower().split(";", 1)[0].strip()
+    if value == "warc/revisit":
+        return "skipped warc revisit"
+    if length is not None and int(length) <= 0:
+        return "skipped empty body"
+    return None
 
 
-def download_capture(row: sqlite3.Row, output_dir: Path, include_media: bool) -> tuple[str, str]:
-    if not is_allowed_mime(row["mime"], include_media):
-        raise ValueError(f"skipped MIME type {row['mime']}")
+def is_allowed_mime(mime: str, include_media: bool = False) -> bool:
+    # include_media no longer gates images. Real files are downloaded either way.
+    del include_media
+    return capture_skip_reason(mime) is None
+
+
+def download_capture(row: sqlite3.Row, output_dir: Path, include_media: bool = False) -> tuple[str, str]:
+    del include_media
+    reason = capture_skip_reason(row["mime"], row["length"])
+    if reason:
+        raise SkipCapture(reason)
     request = urllib.request.Request(row["wayback_url"], headers={"User-Agent": "WinnebagoArchive/0.1 research archive"})
     with urllib.request.urlopen(request, timeout=90) as response:
         data = response.read()
+    if not data:
+        raise SkipCapture("skipped empty body")
     suffix = mimetypes.guess_extension(row["mime"].split(";")[0].strip()) or ".bin"
     path = output_dir / (row["timestamp"] + "_" + safe_name(row["original"]) + suffix)
     path.write_bytes(data)
@@ -179,20 +199,36 @@ def make_zip(output_dir: Path, batch_id: str) -> Path:
     return archive
 
 
-def _promote_skipped_media(con: sqlite3.Connection) -> None:
-    skipped = con.execute("SELECT id, mime FROM captures WHERE state='skipped'").fetchall()
-    ids = [(row["id"],) for row in skipped if is_allowed_mime(row["mime"], True)]
+def promote_real_files(con: sqlite3.Connection) -> int:
+    """Make skipped images and other real files eligible again.
+
+    WARC revisits and empty bodies stay skipped. Older databases marked every
+    non-text row skipped, and INSERT OR IGNORE will not reopen those rows.
+    """
+    skipped = con.execute("SELECT id, mime, length FROM captures WHERE state='skipped'").fetchall()
+    ids = [
+        (row["id"],)
+        for row in skipped
+        if capture_skip_reason(row["mime"], row["length"]) is None
+    ]
     con.executemany(
         "UPDATE captures SET state='pending', error=NULL WHERE id=? AND state='skipped'",
         ids,
     )
     con.commit()
+    return len(ids)
 
 
-def run_batch(con: sqlite3.Connection, output_root: Path, batch_size: int, delay: float, include_media: bool) -> Path | None:
-    if include_media:
-        # Discovery stores non-text rows as skipped. This run opted into media.
-        _promote_skipped_media(con)
+def _mark_skipped(con: sqlite3.Connection, row_id: int, reason: str) -> None:
+    con.execute(
+        "UPDATE captures SET state='skipped', error=? WHERE id=?",
+        (reason, row_id),
+    )
+    con.commit()
+
+
+def run_batch(con: sqlite3.Connection, output_root: Path, batch_size: int, delay: float, include_media: bool = False) -> Path | None:
+    promote_real_files(con)
     batch_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output_dir = output_root / batch_id
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -204,19 +240,22 @@ def run_batch(con: sqlite3.Connection, output_root: Path, batch_size: int, delay
     if not rows:
         return None
     for row in rows:
-        if not is_allowed_mime(row["mime"], include_media):
-            con.execute("UPDATE captures SET state='skipped', error=? WHERE id=?",
-                        (f"skipped MIME type {row['mime']}", row["id"]))
-            con.commit()
+        reason = capture_skip_reason(row["mime"], row["length"])
+        if reason:
+            _mark_skipped(con, row["id"], reason)
             continue
         try:
             path, digest = download_capture(row, output_dir, include_media)
             con.execute("UPDATE captures SET state='done',local_path=?,sha256=?,downloaded_at=? WHERE id=?",
                         (path, digest, datetime.now(timezone.utc).isoformat(), row["id"]))
+            con.commit()
+        except SkipCapture as exc:
+            _mark_skipped(con, row["id"], str(exc))
+            continue
         except Exception as exc:  # keep the batch moving; the error is resumable and visible
             con.execute("UPDATE captures SET state='error',error=?,retry_count=retry_count+1 WHERE id=?",
                         (str(exc)[:1000], row["id"]))
-        con.commit()
+            con.commit()
         time.sleep(max(0.0, delay))
     return make_zip(output_dir, batch_id)
 
@@ -231,7 +270,11 @@ def main() -> None:
     parser.add_argument("--to-year", type=int, default=2025)
     parser.add_argument("--batch-size", type=int, default=500)
     parser.add_argument("--delay", type=float, default=1.5)
-    parser.add_argument("--include-media", action="store_true")
+    parser.add_argument(
+        "--include-media",
+        action="store_true",
+        help="Accepted for compatibility. A normal batch already downloads images and other real files.",
+    )
     args = parser.parse_args()
     con = db_connect(args.db)
     try:
