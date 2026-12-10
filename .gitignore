@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+progress.db
+batch_output/
+.pytest_cache/
+

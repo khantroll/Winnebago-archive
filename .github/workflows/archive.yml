@@ -1,0 +1,53 @@
+name: Archive Wayback captures
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */4 * * *"
+
+concurrency:
+  group: winnebago-archive
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: AnimMouse/setup-rclone@02a3642a1ad72d5b765f48873141b9f26e9082f1 # v1
+      - name: Discover captures
+        run: python -m winnebago_archive --discover
+      - name: Archive next batch
+        run: python -m winnebago_archive --run --batch-size 500 --delay 1.5
+      - name: Upload archive to Google Drive
+        env:
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+          DRIVE_REMOTE: ${{ vars.DRIVE_REMOTE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RCLONE_CONFIG_CONTENT"
+          test -n "$DRIVE_REMOTE"
+          config_file="$RUNNER_TEMP/rclone.conf"
+          printf '%s' "$RCLONE_CONFIG_CONTENT" > "$config_file"
+          export RCLONE_CONFIG="$config_file"
+          shopt -s nullglob
+          archives=(batch_output/classicwinnebagos_*.zip)
+          if ((${#archives[@]})); then
+            rclone copy "${archives[0]}" "$DRIVE_REMOTE" --checkers 2 --transfers 1
+          fi
+          rm -f "$config_file"
+      - name: Save progress database
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add progress.db
+          git diff --cached --quiet || git commit -m "Update archive progress"
+          git push
+
